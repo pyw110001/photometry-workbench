@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="配光工作台。生成 IES 和 LDT，比较室内灯具布置与照度，打印配光报告。" />
+    <meta name="theme-color" content="#11253d" />
+    <title>配光工作台</title>
+    <script>
+      (() => {
+        let theme
+        try {
+          theme = localStorage.getItem('photometry-workbench.theme')
+        } catch {}
+        if (theme !== 'light' && theme !== 'dark') {
+          theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+        }
+        document.documentElement.dataset.theme = theme
+      })()
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
