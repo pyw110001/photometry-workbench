@@ -3,29 +3,43 @@ import type { Dispatch, DragEvent, SetStateAction } from 'react'
 import { ChevronDown, ChevronRight, FolderOpen, Plus, Printer, RotateCcw, Upload } from 'lucide-react'
 import { readPhotometryFile } from '../domain/photometricFiles'
 import { readNumber } from '../domain/photometry'
-import { calculateGrid, initialRoom, makeScheme, planRoom, roomUnits } from '../domain/room'
+import { initialRoom, makeScheme, planRoom, roomUnits } from '../domain/room'
 import type { GridResult, RoomDraft, RoomIssue, RoomLayout, RoomView, Scheme } from '../domain/room'
+import type { IlluminanceLayer, RoomIlluminance } from '../domain/roomReflection'
 import { PlaneLegend, PolarChart, RoomChart, roomContourLevels } from './Charts'
 import { NumberField, SelectField, displayNumber } from './Fields'
 import { calculatorText } from './calculatorText'
 import type { CalculatorLabel, Language, Translate } from './calculatorText'
 import { useContentTransition } from '../useContentTransition'
+import { useRoomIlluminance } from './useRoomIlluminance'
 
 export interface Workspace {
   room: RoomDraft
   schemes: Scheme[]
   selectedId: string | null
   view: RoomView
+  layer: IlluminanceLayer
   showRoom: boolean
   showLayout: boolean
   showCavity: boolean
 }
 
 export function initialWorkspace(): Workspace {
-  return { room: initialRoom(), schemes: [], selectedId: null, view: 'iso', showRoom: true, showLayout: false, showCavity: false }
+  return { room: initialRoom(), schemes: [], selectedId: null, view: 'iso', layer: 'total', showRoom: true, showLayout: false, showCavity: false }
 }
 
 const views: RoomView[] = ['plan', 'iso', 'x', 'y']
+const layers: IlluminanceLayer[] = ['total', 'direct', 'reflected']
+const reflectionMessages = {
+  'iteration-limit': 'reflectionLimited',
+  'no-steady-state': 'reflectionPerfect',
+  unavailable: 'reflectionUnavailable',
+} as const
+
+function reflectionNotice(result: RoomIlluminance | null, t: Translate): string {
+  const status = result?.reflectionStatus
+  return status && status !== 'pending' && status !== 'ready' ? t(reflectionMessages[status]) : ''
+}
 const roomIssue: Record<RoomIssue, CalculatorLabel> = {
   size: 'issueSize', reflectance: 'issueReflection', target: 'issueTarget', spacing: 'issueSpacing',
   'room-fit': 'issueFit', 'light-loss': 'issueLLF', flux: 'issueFlux', 'layout-size': 'issueCount',
@@ -35,31 +49,6 @@ function schemeName(index: number): string {
   let name = ''
   for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + (n - 1) % 26) + name
   return name
-}
-
-function useGrid(scheme: Scheme | undefined, layout: RoomLayout | undefined) {
-  const [answer, setAnswer] = useState<{ scheme: Scheme; layout: RoomLayout; grid: GridResult }>()
-  useEffect(() => {
-    if (!layout || !scheme) return
-    let worker: Worker | undefined
-    const record = (grid: GridResult) => setAnswer({ scheme, layout, grid })
-    const timer = window.setTimeout(() => {
-      try {
-        worker = new Worker(new URL('../domain/room.worker.ts', import.meta.url), { type: 'module' })
-        worker.onmessage = (event: MessageEvent<GridResult>) => record(event.data)
-        worker.onerror = () => { worker?.terminate(); record(calculateGrid(scheme, layout)) }
-        worker.postMessage({ scheme, layout })
-      } catch {
-        worker?.terminate()
-        record(calculateGrid(scheme, layout))
-      }
-    }, 55)
-    return () => {
-      window.clearTimeout(timer)
-      worker?.terminate()
-    }
-  }, [layout, scheme])
-  return answer?.layout === layout && answer?.scheme === scheme ? answer?.grid ?? null : null
 }
 
 function RoomSettings({ room, patch, current, layout, open, t }: {
@@ -148,15 +137,24 @@ function MetricRows({ rows }: { rows: Metric[] }) {
 const withUnit = (value: number | undefined, suffix: string, digits = 2) =>
   value === undefined ? '—' : displayNumber(value, digits) + ' ' + suffix
 
-function resultMetrics(layout: RoomLayout | undefined, grid: GridResult | null, unit: ReturnType<typeof roomUnits>, t: Translate): Metric[] {
-  const llf = layout?.lightLoss ?? 1
+function illuminanceDigits(layer: IlluminanceLayer, unit: string): number {
+  if (unit === 'fc') return 2
+  return layer === 'direct' ? 0 : 1
+}
+
+function resultMetrics(layout: RoomLayout | undefined, result: RoomIlluminance | null, layer: IlluminanceLayer,
+  unit: ReturnType<typeof roomUnits>, t: Translate): Metric[] {
+  const grid = result?.[layer]
+  const digits = illuminanceDigits(layer, unit.illuminance)
   return [
-    [t('calculated'), withUnit(layout?.average, unit.illuminance, 0), 'lumen-average'],
-    [t('direct'), withUnit(grid ? grid.average * llf : undefined, unit.illuminance, 0), 'direct-average'],
-    [t('minimum'), withUnit(grid ? grid.min * llf : undefined, unit.illuminance, 0), 'illuminance-min'],
-    [t('maximum'), withUnit(grid ? grid.max * llf : undefined, unit.illuminance, 0), 'illuminance-max'],
+    [t('totalAverage'), withUnit(result?.total?.average, unit.illuminance, digits), 'total-average'],
+    [t('directAverage'), withUnit(result?.direct.average, unit.illuminance, digits), 'direct-average'],
+    [t('reflectedAverage'), withUnit(result?.reflected?.average, unit.illuminance, digits), 'reflected-average'],
+    [t('minimum'), withUnit(grid?.min, unit.illuminance, digits), 'illuminance-min'],
+    [t('maximum'), withUnit(grid?.max, unit.illuminance, digits), 'illuminance-max'],
     ['Emin/Eavg', displayNumber(grid && grid.average > 0 ? grid.min / grid.average : null), 'uniformity-avg'],
     ['Emin/Emax', displayNumber(grid && grid.max > 0 ? grid.min / grid.max : null), 'uniformity-max'],
+    [t('calculated'), withUnit(layout?.average, unit.illuminance, 0), 'lumen-average'],
     [t('density'), withUnit(layout?.powerDensity, unit.power), 'power-density'],
     [t('quantity'), displayNumber(layout?.installed, 0), 'installed-count'],
   ]
@@ -171,15 +169,15 @@ function spacingMetrics(layout: RoomLayout | undefined, unit: ReturnType<typeof 
   ]
 }
 
-function ResultPanel({ workspace, patch, grid, layout, label, t }: {
-  workspace: Workspace; patch: (value: Partial<Workspace>) => void; grid: GridResult | null; layout?: RoomLayout; label: string; t: Translate
+function ResultPanel({ workspace, patch, result, layout, label, t }: {
+  workspace: Workspace; patch: (value: Partial<Workspace>) => void; result: RoomIlluminance | null; layout?: RoomLayout; label: string; t: Translate
 }) {
   const unit = roomUnits(workspace.room.units)
   return (
     <aside className="panel room-results" aria-labelledby="calculation-heading">
       <div className="room-block">
         <h2 id="calculation-heading">{t('result')}{label && ' · ' + label}</h2>
-        <MetricRows rows={resultMetrics(layout, grid, unit, t)} />
+        <MetricRows rows={resultMetrics(layout, result, workspace.layer, unit, t)} />
       </div>
       <div className="room-block">
         <h2>{t('spacingResult')}</h2>
@@ -209,7 +207,7 @@ function ResultPanel({ workspace, patch, grid, layout, label, t }: {
   )
 }
 
-function HeatLegend({ grid, layout, t }: { grid: GridResult; layout: RoomLayout; t: Translate }) {
+function HeatLegend({ grid, layout, layer, t }: { grid: GridResult; layout: RoomLayout; layer: IlluminanceLayer; t: Translate }) {
   const contours = roomContourLevels(grid)
   const innerTicks = contours.filter(level => {
     const ratio = (level - grid.min) / (grid.max - grid.min)
@@ -217,20 +215,21 @@ function HeatLegend({ grid, layout, t }: { grid: GridResult; layout: RoomLayout;
   })
   const ticks = grid.min === grid.max ? [grid.min] : [grid.min, ...innerTicks, grid.max]
   const suffix = roomUnits(layout.units).illuminance
+  const digits = illuminanceDigits(layer, suffix)
   return (
     <figcaption className="room-legend">
       <div className="heat-key">
-        <span>{t('illuminance')} ({suffix})</span>
+        <span>{t(layer)} ({suffix})</span>
         <div className="heat-scale">
           <div className="heat-ramp" />
           <div className="heat-ticks">{ticks.map((tick, index) => (
-            <span key={index} style={{ left: tick === grid.min ? '0%' : (tick - grid.min) / (grid.max - grid.min) * 100 + '%' }}>{displayNumber(tick, 0)}</span>
+            <span key={index} style={{ left: tick === grid.min ? '0%' : (tick - grid.min) / (grid.max - grid.min) * 100 + '%' }}>{displayNumber(tick, digits)}</span>
           ))}</div>
         </div>
       </div>
       <div className="drawing-key">
         <span><i />{t('luminaire')} ({layout.installed}, {layout.columns} × {layout.rows})</span>
-        {contours.length > 0 && <span><i className="contour-swatch" />{t('contour')} · {contours.map(value => displayNumber(value, 0)).join(' / ')} {suffix}</span>}
+        {contours.length > 0 && <span><i className="contour-swatch" />{t('contour')} · {contours.map(value => displayNumber(value, digits)).join(' / ')} {suffix}</span>}
       </div>
     </figcaption>
   )
@@ -274,7 +273,7 @@ function FixturePanel({ workspace, scheme, plans, choose, onEdit, onAdd, t }: {
         {workspace.schemes.length > 1 && <section className="scheme-comparison" aria-labelledby="comparison-heading">
           <h3 id="comparison-heading">{t('comparison')}</h3>
           <table className="data-table">
-            <thead><tr><th>{t('luminaire')}</th><th>{t('illuminance')} ({unit.illuminance})</th><th>{t('density')} ({unit.power})</th><th>{t('quantity')}</th></tr></thead>
+            <thead><tr><th>{t('luminaire')}</th><th>{t('calculated')} ({unit.illuminance})</th><th>{t('density')} ({unit.power})</th><th>{t('quantity')}</th></tr></thead>
             <tbody>
               {workspace.schemes.map((item, i) => {
                 const values = plans[i].layout
@@ -291,10 +290,12 @@ function FixturePanel({ workspace, scheme, plans, choose, onEdit, onAdd, t }: {
   )
 }
 
-function CalculatorPrint({ layout, grid, scheme, label, room, t }: {
-  layout: RoomLayout; grid: GridResult; scheme: Scheme; label: string; room: RoomDraft; t: Translate
+function CalculatorPrint({ layout, grid, result, layer, scheme, label, room, t }: {
+  layout: RoomLayout; grid: GridResult; result: RoomIlluminance; layer: IlluminanceLayer
+  scheme: Scheme; label: string; room: RoomDraft; t: Translate
 }) {
   const unit = roomUnits(layout.units)
+  const notice = reflectionNotice(result, t)
   return (
     <article className="calculator-print-sheet">
       <h1>{t('title')}</h1>
@@ -304,12 +305,13 @@ function CalculatorPrint({ layout, grid, scheme, label, room, t }: {
           {' · '}{t('workplane')} {withUnit(layout.workplane, unit.dimension)}{' · '}{t('samples')} {layout.grid} × {layout.grid}</p>
         <p>{t('installation')} {t(room.mounting)} · {t('fixtureHeight')} {withUnit(layout.fixtureHeight, unit.dimension)}
           {' · '}{t('ceiling')} {room.reflectCeiling}% · {t('walls')} {room.reflectWalls}% · {t('floor')} {room.reflectFloor}%</p>
+        <p>{t('layer')} · <strong>{t(layer)}</strong>{notice && ' · ' + notice}</p>
       </div>
       <div className="print-room-drawing"><RoomChart layout={layout} scheme={scheme} grid={grid}
-        label={t('plotting')} options={{ view: 'plan', showRoom: true, showLayout: true }} /></div>
-      <HeatLegend layout={layout} grid={grid} t={t} />
+        label={t('plotting') + ' · ' + t(layer)} options={{ view: 'plan', showRoom: true, showLayout: true }} /></div>
+      <HeatLegend layout={layout} grid={grid} layer={layer} t={t} />
       <div className="print-room-results">
-        <section><h2>{t('result')}</h2><MetricRows rows={resultMetrics(layout, grid, unit, t).map(([name, value]) => [name, value])} /></section>
+        <section><h2>{t('result')}</h2><MetricRows rows={resultMetrics(layout, result, layer, unit, t).map(([name, value]) => [name, value])} /></section>
         <section><h2>{t('spacingResult')}</h2><MetricRows rows={spacingMetrics(layout, unit, t).map(([name, value]) => [name, value])} /></section>
       </div>
       <section className="print-fixture">
@@ -349,8 +351,11 @@ export function Calculator({ workspace, setWorkspace, language, setLanguage, dar
   const selected = workspace.schemes.findIndex(scheme => scheme.id === workspace.selectedId)
   const scheme = workspace.schemes[selected]
   const { layout, issue } = plans[selected] ?? {}
-  const grid = useGrid(scheme, layout)
-  useContentTransition(roomPlot, workspace.view + ':' + workspace.selectedId)
+  const result = useRoomIlluminance(scheme, layout)
+  const grid = result?.[workspace.layer] ?? null
+  const pending = !result || (workspace.layer !== 'direct' && result.reflectionStatus === 'pending')
+  const notice = reflectionNotice(result, t)
+  useContentTransition(roomPlot, workspace.view + ':' + workspace.layer + ':' + workspace.selectedId)
   const open = () => input.current?.click()
   const label = scheme ? schemeName(selected) : ''
   useEffect(() => () => { requestVersion.current++ }, [])
@@ -452,25 +457,31 @@ export function Calculator({ workspace, setWorkspace, language, setLanguage, dar
                 {views.map(view => <button type="button" key={view} aria-pressed={workspace.view === view}
                   onClick={() => patch({ view })}>{t(view)}</button>)}
               </div>
+              <div className="segmented room-layer-switcher" role="group" aria-label={t('layer')}>
+                {layers.map(layer => <button type="button" key={layer} aria-pressed={workspace.layer === layer}
+                  onClick={() => patch({ layer })}>{t(layer)}</button>)}
+              </div>
+              {notice && <p className="room-reflection-note" role="status">{notice}</p>}
             </div>
             {layout && scheme ? <>
-              <div className="room-plot" ref={roomPlot} data-view={workspace.view} aria-busy={!grid}>
-                <RoomChart layout={layout} scheme={scheme} grid={grid} dark={dark} label={t(workspace.view) + ' · ' + t('plotting')}
+              <div className="room-plot" ref={roomPlot} data-view={workspace.view} data-layer={workspace.layer} aria-busy={pending}>
+                <RoomChart layout={layout} scheme={scheme} grid={grid} dark={dark} label={t(workspace.view) + ' · ' + t(workspace.layer)}
                   options={{ view: workspace.view, showRoom: workspace.showRoom, showLayout: workspace.showLayout }} />
-                {!grid && <span className="computing" role="status">{t('computing')}</span>}
+                {pending && <span className="computing" role="status">{t(result ? 'reflecting' : 'computing')}</span>}
               </div>
-              {grid && (workspace.view === 'plan' || workspace.view === 'iso') && <HeatLegend grid={grid} layout={layout} t={t} />}
+              {grid && (workspace.view === 'plan' || workspace.view === 'iso') && <HeatLegend grid={grid} layout={layout} layer={workspace.layer} t={t} />}
             </> : <div className="room-canvas-empty">
               <FolderOpen size={33} strokeWidth={1.4} aria-hidden="true" />
               <p role={issue ? 'alert' : undefined}>{issue ? t(roomIssue[issue]) : t('empty')}</p>
               {!scheme && <button className="button primary" type="button" onClick={open}><Upload size={17} />{t('import')}</button>}
             </div>}
           </section>
-          <ResultPanel workspace={workspace} patch={patch} grid={grid} layout={layout} label={label} t={t} />
+          <ResultPanel workspace={workspace} patch={patch} result={result} layout={layout} label={label} t={t} />
         </div>
         <FixturePanel workspace={workspace} scheme={scheme} plans={plans} choose={selectedId => patch({ selectedId })} onEdit={updateScheme} onAdd={open} t={t} />
       </div>
-      {layout && grid && scheme && <CalculatorPrint layout={layout} grid={grid} scheme={scheme} label={label} room={workspace.room} t={t} />}
+      {layout && grid && result && scheme && <CalculatorPrint layout={layout} grid={grid} result={result} layer={workspace.layer}
+        scheme={scheme} label={label} room={workspace.room} t={t} />}
       {dragging && <div className="file-drop-overlay"><Upload size={36} />{t('drop')}</div>}
     </main>
   )

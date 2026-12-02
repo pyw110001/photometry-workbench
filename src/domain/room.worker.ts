@@ -1,10 +1,15 @@
-import { calculateGrid } from './room'
-import type { RoomLayout, Scheme } from './room'
+import { createRoomSolver, directOnly } from './roomReflection'
+import type { RoomCalculationMessage, RoomCalculationRequest } from './roomReflection'
 
-type Job = { scheme: Scheme; layout: RoomLayout }
+const solve = createRoomSolver()
+const send = (message: RoomCalculationMessage) => self.postMessage(message)
 
-self.addEventListener('message', (event: MessageEvent<Job>) => {
-  const { scheme, layout } = event.data
-  const result = calculateGrid(scheme, layout)
-  self.postMessage(result, { transfer: [result.values.buffer] })
+self.addEventListener('message', (event: MessageEvent<RoomCalculationRequest>) => {
+  const { id, scheme, layout } = event.data
+  try {
+    const result = solve(scheme, layout, direct => send({ id, result: directOnly(direct, 'pending') }))
+    send({ id, result })
+  } catch {
+    send({ id, failed: true })
+  }
 })

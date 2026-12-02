@@ -130,6 +130,7 @@ def verify_main_flow(browser, url, artifacts):
 
     page.get_by_role("button", name="转入照度计算", exact=True).click()
     page.wait_for_url("**/#calculator")
+    page.get_by_role("button", name="直射照度", exact=True).click()
     default = observe_grid(page)
     assert default == {
         "lumen-average": "325 lx", "direct-average": "500 lx",
@@ -187,6 +188,7 @@ def verify_main_flow(browser, url, artifacts):
     picker = 'input[type="file"]'
     import_bytes(page, picker, "DL-36.ies", ies)
     expect(page.get_by_role("heading", name="计算结果 · A")).to_be_visible()
+    page.get_by_role("button", name="直射照度", exact=True).click()
     from_ies = observe_grid(page)
     drop_fixture(page, "DL-36.ldt", ldt)
     expect(page.get_by_role("heading", name="计算结果 · B")).to_be_visible()
@@ -209,6 +211,7 @@ def verify_main_flow(browser, url, artifacts):
             if route == "calculator":
                 page.get_by_role("button", name="重置", exact=True).click()
                 import_bytes(page, picker, "DL-36.ies", ies)
+                page.get_by_role("button", name="直射照度", exact=True).click()
                 assert observe_grid(page) == default
                 page.get_by_role("button", name="平面", exact=True).click()
             page.evaluate("window.scrollTo(0, 0)")
@@ -216,6 +219,149 @@ def verify_main_flow(browser, url, artifacts):
     assert not errors, errors
     context.close()
     return ies, {"default": default, "raised": raised, "manual_count": manual_count, "suspended": suspended}
+
+
+def verify_reflection(browser, url, artifacts):
+    context = browser.new_context(
+        viewport={"width": 1536, "height": 1024}, accept_downloads=True,
+        color_scheme="dark", reduced_motion="reduce",
+    )
+    page = context.new_page()
+    page.set_default_timeout(7000)
+    errors = []
+    workers = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("worker", lambda worker: workers.append(worker))
+    page.goto(url + "#generator")
+    page.get_by_label("灯具型号", exact=True).fill("Reflection-60")
+    page.get_by_label("配光平面", exact=True).select_option("axis")
+    page.get_by_label("C0–C180 光束角", exact=True).fill("60")
+    page.get_by_label("单颗光通量", exact=True).fill("2000")
+    page.get_by_label("功率", exact=True).fill("20")
+    ies = download(page, "下载 IES")
+    ldt = download(page, "下载 LDT")
+    page.get_by_role("link", name="照度计算", exact=True).click()
+    picker = 'input[type="file"]'
+    import_bytes(page, picker, "Reflection-60.ies", ies)
+
+    plot = page.locator(".room-plot")
+    chart = plot.locator("canvas")
+    legend = page.locator(".room-figure .heat-key")
+    total = page.get_by_role("button", name="总照度", exact=True)
+    direct = page.get_by_role("button", name="直射照度", exact=True)
+    reflected = page.get_by_role("button", name="反射照度", exact=True)
+    page.get_by_role("button", name="平面", exact=True).click()
+    expect(total).to_have_attribute("aria-pressed", "true")
+    page.get_by_label("自动布置", exact=True).uncheck()
+    for field, value in [
+        ("宽度 Y", "10"), ("高度 Z", "10"), ("行数", "4"), ("列数", "4"),
+        ("X 向间距", "2.4"), ("Y 向间距", "3"),
+    ]:
+        page.get_by_label(field, exact=True).fill(value)
+    page.get_by_label("采样网格", exact=True).select_option("40")
+    walls = page.get_by_label("墙面", exact=True)
+    ceiling = page.get_by_label("天花", exact=True)
+    floor = page.get_by_label("地面", exact=True)
+
+    def readings():
+        observe_grid(page)
+        output = {}
+        for name in ("direct", "reflected", "total"):
+            value = page.get_by_test_id(name + "-average").inner_text()
+            output[name] = float(value.split()[0].replace(",", ""))
+        return output
+
+    comparisons = {}
+    images = []
+    for ratio in ("10", "50", "90"):
+        walls.fill(ratio)
+        values = readings()
+        expect(page.get_by_test_id("arrangement")).to_have_text("4 × 4")
+        expect(page.get_by_test_id("installed-count")).to_have_text("16")
+        expect(page.get_by_test_id("fixture-spacing")).to_have_text("2.4 × 3 m")
+        expect(legend).to_contain_text("总照度 (lx)")
+        assert abs(values["direct"] + values["reflected"] - values["total"]) <= 0.15
+        comparisons[ratio] = values
+        images.append(chart.evaluate("canvas => canvas.toDataURL()"))
+        if ratio in ("10", "90"):
+            page.evaluate("window.scrollTo(0, 0)")
+            page.screenshot(path=artifacts / f"reflection-wall-{ratio}.png")
+
+    assert len(set(images)) == 3
+    assert len({values["direct"] for values in comparisons.values()}) == 1
+    for metric in ("reflected", "total"):
+        assert comparisons["10"][metric] < comparisons["50"][metric] < comparisons["90"][metric]
+    baseline = comparisons["90"]
+
+    ceiling.fill("30")
+    low_ceiling = readings()
+    assert low_ceiling["direct"] == baseline["direct"] and low_ceiling["total"] < baseline["total"]
+    ceiling.fill("70")
+    floor.fill("50")
+    high_floor = readings()
+    assert high_floor["direct"] == baseline["direct"] and high_floor["total"] > baseline["total"]
+    floor.fill("20")
+
+    for ratio in ("10", "90", "20", "50", "90"):
+        walls.fill(ratio)
+    assert readings() == baseline
+    assert len(workers) == 1, "Material changes should reuse the background worker"
+
+    total_minimum = page.get_by_test_id("illuminance-min").inner_text()
+    total_uniformity = page.get_by_test_id("uniformity-avg").inner_text()
+    reflected.click()
+    expect(plot).to_have_attribute("data-layer", "reflected")
+    expect(legend).to_contain_text("反射照度 (lx)")
+    assert page.get_by_test_id("illuminance-min").inner_text() != total_minimum
+    assert page.get_by_test_id("uniformity-avg").inner_text() != total_uniformity
+    expect(page.locator(".print-geometry")).to_contain_text("照度图层 · 反射照度")
+    print_page(page, "打印", artifacts / "reflected-illuminance.pdf")
+
+    total.click()
+    expect(page.locator(".print-geometry")).to_contain_text("墙面 90%")
+    expect(page.locator(".print-geometry")).to_contain_text("照度图层 · 总照度")
+    print_page(page, "打印", artifacts / "total-illuminance.pdf")
+
+    import_bytes(page, picker, "Reflection-60.ldt", ldt)
+    expect(page.get_by_role("heading", name="计算结果 · B")).to_be_visible()
+    assert readings() == baseline
+
+    for field in (ceiling, walls, floor):
+        field.fill("0")
+    zero = readings()
+    assert zero["reflected"] == 0 and zero["total"] == zero["direct"]
+    for field in (ceiling, walls, floor):
+        field.fill("99")
+    expect(page.locator(".room-reflection-note")).to_contain_text("64 轮")
+    assert readings()["total"] > baseline["total"]
+    for field in (ceiling, walls, floor):
+        field.fill("100")
+    expect(page.locator(".room-reflection-note")).to_contain_text("没有有限稳态值")
+    expect(page.get_by_test_id("total-average")).to_have_text("—")
+    expect(page.get_by_role("button", name="打印", exact=True)).to_be_disabled()
+    direct.click()
+    expect(legend).to_contain_text("直射照度 (lx)")
+    expect(page.get_by_role("button", name="打印", exact=True)).to_be_enabled()
+
+    for field, value in [(ceiling, "70"), (walls, "90"), (floor, "20")]:
+        field.fill(value)
+    total.click()
+    assert readings() == baseline
+    page.get_by_label("单位", exact=True).select_option("imperial")
+    observe_grid(page)
+    expect(page.get_by_test_id("total-average")).to_contain_text("fc")
+    expect(legend).to_contain_text("总照度 (fc)")
+    page.get_by_label("单位", exact=True).select_option("metric")
+    assert readings() == baseline
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    expect(total).to_have_attribute("aria-pressed", "true")
+    verify_overflow(page)
+    page.evaluate("window.scrollTo(0, 0)")
+    page.screenshot(path=artifacts / "reflection-mobile-390.png", full_page=True)
+    assert not errors, errors
+    context.close()
+    return {"wall_percent": comparisons, "zero": zero, "ceiling_30_percent": low_ceiling, "floor_50_percent": high_floor}
 
 
 def watch_motion(page):
@@ -431,12 +577,16 @@ def main():
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
         fixture, metrics = verify_main_flow(browser, url, artifacts)
-        output = {"workbench": metrics, "theme_and_motion": verify_theme_and_motion(browser, url, fixture, artifacts)}
+        output = {
+            "workbench": metrics,
+            "theme_and_motion": verify_theme_and_motion(browser, url, fixture, artifacts),
+            "reflection": verify_reflection(browser, url, artifacts),
+        }
         if args.reference:
             output["reference"] = verify_reference(browser, fixture, metrics)
         (artifacts / "browser-results.json").write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         browser.close()
-    print("Browser flows, downloads, theme, motion and print verified. Artifacts:", artifacts)
+    print("Browser flows, downloads, reflection, theme, motion and print verified. Artifacts:", artifacts)
 
 
 if __name__ == "__main__":

@@ -34,6 +34,12 @@ export interface Scheme {
   symbolWidth: string
 }
 
+export interface RoomReflectance {
+  ceiling: number
+  walls: number
+  floor: number
+}
+
 export interface RoomLayout {
   units: RoomDraft['units']
   grid: RoomDraft['grid']
@@ -58,6 +64,7 @@ export interface RoomLayout {
   fcr: number
   cu: number
   lightLoss: number
+  reflectance: RoomReflectance
   flux: number
   downRatio: number
   peakCandela: number
@@ -100,6 +107,10 @@ export function roomUnits(units: RoomDraft['units']) {
   return units === 'metric'
     ? { dimension: 'm', illuminance: 'lx', power: 'W/m²' }
     : { dimension: 'ft', illuminance: 'fc', power: 'W/ft²' }
+}
+
+export function roomMetreScale(units: RoomDraft['units']) {
+  return units === 'metric' ? 1 : metresPerFoot
 }
 
 function positive(value: number): boolean {
@@ -182,7 +193,8 @@ export function planRoom(draft: RoomDraft, scheme: Scheme): { layout?: RoomLayou
       average: installed * flux * cu * lightLoss / area,
       powerDensity: installed * scheme.luminaire.watts / area,
       rcr, ccr: cavity(height - fixtureHeight, length, width), fcr: cavity(workplane, length, width),
-      cu, lightLoss, flux, downRatio, peakCandela: summary.peak.value, automatic,
+      cu, lightLoss, reflectance: { ceiling, walls: wall, floor }, flux, downRatio,
+      peakCandela: summary.peak.value, automatic,
     },
   }
 }
@@ -196,13 +208,10 @@ export function fixturePositions(layout: RoomLayout) {
 
 export function calculateGrid(scheme: Scheme, layout: RoomLayout): GridResult {
   const metric = layout.units === 'metric'
-  const unit = metric ? 1 : metresPerFoot
+  const unit = roomMetreScale(layout.units)
   const dz = Math.max(0.05, layout.mountingDistance * unit)
   const positions = fixturePositions(layout).map(({ x, y }) => ({ x: x * unit, y: y * unit }))
   const values = new Float64Array(layout.grid ** 2)
-  let min = Infinity
-  let max = 0
-  let total = 0
   for (let y = 0; y < layout.grid; y++) {
     const pointY = (y + 0.5) / layout.grid * layout.width * unit
     for (let x = 0; x < layout.grid; x++) {
@@ -220,10 +229,23 @@ export function calculateGrid(scheme: Scheme, layout: RoomLayout): GridResult {
       }
       if (!metric) illuminance /= luxPerFootCandle
       values[y * layout.grid + x] = illuminance
-      min = Math.min(min, illuminance)
-      max = Math.max(max, illuminance)
-      total += illuminance
     }
   }
+  return summarizeGrid(values)
+}
+
+export function summarizeGrid(values: Float64Array): GridResult {
+  let min = Infinity
+  let max = 0
+  let total = 0
+  for (const illuminance of values) {
+    min = Math.min(min, illuminance)
+    max = Math.max(max, illuminance)
+    total += illuminance
+  }
   return { values, average: total / values.length, min, max }
+}
+
+export function scaleGrid(grid: GridResult, factor: number): GridResult {
+  return factor === 1 ? grid : summarizeGrid(grid.values.map(value => value * factor))
 }
