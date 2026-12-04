@@ -78,6 +78,7 @@ def print_page(page, name, path):
     assert page.evaluate("window.printInvocations") == 1
     data = page.pdf(path=path, prefer_css_page_size=True, print_background=True)
     assert data.startswith(b"%PDF-")
+    assert len(re.findall(rb"/Type\s*/Page\b", data)) == 1, f"Expected a single A4 page in {path.name}"
 
 
 def verify_main_flow(browser, url, artifacts):
@@ -364,6 +365,85 @@ def verify_reflection(browser, url, artifacts):
     return {"wall_percent": comparisons, "zero": zero, "ceiling_30_percent": low_ceiling, "floor_50_percent": high_floor}
 
 
+def verify_calculation_conditions(browser, url, artifacts, fixture):
+    context = browser.new_context(viewport={"width": 1536, "height": 1024}, color_scheme="light", reduced_motion="reduce")
+    page = context.new_page()
+    page.set_default_timeout(7000)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.goto(url + "#calculator")
+    import_bytes(page, 'input[type="file"]', "Conditions-36.ies", fixture)
+
+    def field(name):
+        return page.get_by_label(name, exact=True)
+
+    def readings():
+        observe_grid(page)
+        return {
+            layer: float(page.get_by_test_id(layer + "-average").inner_text().split()[0].replace(",", ""))
+            for layer in ("direct", "reflected", "total")
+        }
+
+    field("数量").fill("27")
+    expect(page.get_by_test_id("arrangement")).to_have_text("9 × 3")
+    field("自动布置").uncheck()
+    page.get_by_role("button", name="平面", exact=True).click()
+    before = readings()
+    chart = page.locator(".room-plot canvas")
+    original_heatmap = chart.evaluate("canvas => canvas.toDataURL()")
+
+    field("采样网格").select_option("custom")
+    field("采样列数").fill("9")
+    field("采样行数").fill("5")
+    page.get_by_text("工作面退边", exact=True).click()
+    for name, value in [("X 起端", "0.6"), ("X 末端", "1.2"), ("Y 起端", "0.3"), ("Y 末端", "0.5")]:
+        field(name).fill(value)
+    custom = readings()
+    for identifier, text in [("calculation-x", "0.6–8.8 m"), ("calculation-y", "0.3–4.5 m"), ("calculation-grid", "9 × 5")]:
+        expect(page.get_by_test_id(identifier)).to_have_text(text)
+    assert custom != before
+    assert chart.evaluate("canvas => canvas.toDataURL()") != original_heatmap
+    expect(page.locator(".room-results .room-block", has=page.get_by_role("heading", name="布灯预估")).get_by_test_id("lumen-average")).to_be_visible()
+
+    field("光中心高度").fill("2.9")
+    measured_height = readings()
+    assert measured_height["direct"] != custom["direct"]
+    field("维护系数 (MF)").fill("0.8")
+    for output in ("25", "100", "75", "50"):
+        field("灯具输出比例").fill(output)
+    scaled = readings()
+    assert all(abs(scaled[layer] - measured_height[layer] * 0.4) < 0.08 for layer in scaled), (measured_height, scaled)
+    expect(page.get_by_test_id("arrangement")).to_have_text("9 × 3")
+    geometry = page.locator(".print-geometry")
+    for text in ("X 计算范围 0.6–8.8 m", "Y 计算范围 0.3–4.5 m", "采样网格 9 × 5", "安装高度 3 m · 光中心高度 2.9 m", "维护系数 (MF) 0.8", "灯具输出比例 50 %"):
+        expect(geometry).to_contain_text(text)
+    print_page(page, "打印", artifacts / "calculation-conditions.pdf")
+    page.evaluate("window.scrollTo(0, 0)")
+    page.screenshot(path=artifacts / "calculation-conditions-desktop-1536.png", full_page=True)
+
+    page.get_by_role("button", name="轴测", exact=True).click()
+    assert readings() == scaled
+    field("采样行数").fill("0")
+    expect(page.get_by_role("alert")).to_contain_text("采样行列须为正整数")
+    expect(page.get_by_role("button", name="打印", exact=True)).to_be_disabled()
+    field("采样行数").fill("1")
+    observe_grid(page)
+    expect(page.locator(".room-figure .contour-swatch")).to_have_count(0)
+    field("采样行数").fill("5")
+    field("灯具输出比例").fill("0")
+    assert readings() == {"total": 0, "direct": 0, "reflected": 0}
+    field("灯具输出比例").fill("50")
+    assert readings() == scaled
+
+    page.set_viewport_size({"width": 390, "height": 844})
+    verify_overflow(page)
+    page.evaluate("window.scrollTo(0, 0)")
+    page.screenshot(path=artifacts / "calculation-conditions-mobile-390.png", full_page=True)
+    assert not errors, errors
+    context.close()
+    return {"original": before, "setbacks_and_fixed_grid": custom, "photometric_height_2.9_m": measured_height, "mf_0.8_output_50_percent": scaled}
+
+
 def watch_motion(page):
     page.evaluate(
         """() => {
@@ -581,12 +661,13 @@ def main():
             "workbench": metrics,
             "theme_and_motion": verify_theme_and_motion(browser, url, fixture, artifacts),
             "reflection": verify_reflection(browser, url, artifacts),
+            "calculation_conditions": verify_calculation_conditions(browser, url, artifacts, fixture),
         }
         if args.reference:
             output["reference"] = verify_reference(browser, fixture, metrics)
         (artifacts / "browser-results.json").write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         browser.close()
-    print("Browser flows, downloads, reflection, theme, motion and print verified. Artifacts:", artifacts)
+    print("Browser flows, downloads, reflection, calculation conditions, theme, motion and print verified. Artifacts:", artifacts)
 
 
 if __name__ == "__main__":

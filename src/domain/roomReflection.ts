@@ -82,8 +82,8 @@ function emissionDirections(grid: IntensityGrid, rotation: number, count: number
   return directions
 }
 
-function surfaceIlluminance(room: ReflectionRoom, scheme: Scheme, layout: RoomLayout): Float64Array | null {
-  const rayCount = Math.min(4096, Math.floor(2_000_000 / layout.installed))
+function surfaceIlluminance(room: ReflectionRoom, scheme: Scheme, layout: RoomLayout, raysPerFixture: number): Float64Array | null {
+  const rayCount = Math.min(raysPerFixture, Math.floor(2_000_000 / layout.installed))
   const directions = emissionDirections(scheme.luminaire.grid, scheme.rotation, rayCount)
   if (directions.length === 0) return null
 
@@ -147,7 +147,7 @@ export function directOnly(direct: GridResult, reflectionStatus: 'pending' | 'un
   return { direct, total: null, reflected: null, reflectionStatus }
 }
 
-export function createRoomSolver() {
+export function createRoomSolver({ surfaceDivisions = 10, raysPerFixture = 4096 } = {}) {
   let geometryCache: { key: string; room: ReflectionRoom | null } | undefined
   let workplaneCache: { key: string; weights: Float64Array | null } | undefined
   let incidentCache: { key: string; values: Float64Array | null } | undefined
@@ -158,11 +158,18 @@ export function createRoomSolver() {
     const dimensions: Vector = [layout.length * unit, layout.width * unit, layout.height * unit]
     const geometryKey = dimensions.join('/')
     const fixtureKey = [scheme.id, scheme.rotation, layout.rows, layout.columns, layout.edgeX, layout.edgeY,
-      layout.spacingX, layout.spacingY, layout.units, layout.fixtureHeight, layout.flux].join('/')
-    const planeKey = [geometryKey, layout.workplane * unit, layout.grid].join('/')
-    const directKey = [planeKey, fixtureKey, layout.mountingDistance].join('/')
+      layout.spacingX, layout.spacingY, layout.units, layout.fixtureHeight,
+      layout.fixtureLocations?.flatMap(({ x, y }) => [x, y]).join(','), layout.flux].join('/')
+    const { xs, ys } = layout.workplaneGrid
+    const planeKey = [geometryKey, layout.workplane * unit, xs.join(','), ys.join(',')].join('/')
+    const { lightFactor } = layout
+    if (lightFactor === 0) {
+      const dark = summarizeGrid(new Float64Array(xs.length * ys.length))
+      return { direct: dark, reflected: dark, total: dark, reflectionStatus: 'ready' }
+    }
+    const directKey = [planeKey, fixtureKey].join('/')
     if (directCache?.key !== directKey) directCache = { key: directKey, grid: calculateGrid(scheme, layout) }
-    const direct = scaleGrid(directCache.grid, layout.lightLoss)
+    const direct = scaleGrid(directCache.grid, lightFactor)
 
     const { ceiling, walls, floor } = layout.reflectance
     if (ceiling === 0 && walls === 0 && floor === 0) {
@@ -173,17 +180,20 @@ export function createRoomSolver() {
     onDirect?.(direct)
 
     if (geometryCache?.key !== geometryKey) {
-      geometryCache = { key: geometryKey, room: createReflectionRoom(dimensions) }
+      geometryCache = { key: geometryKey, room: createReflectionRoom(dimensions, surfaceDivisions) }
     }
     const room = geometryCache.room
     if (!room) return directOnly(direct, 'unavailable')
 
     const incidentKey = geometryKey + '/' + fixtureKey
     if (incidentCache?.key !== incidentKey) {
-      incidentCache = { key: incidentKey, values: surfaceIlluminance(room, scheme, layout) }
+      incidentCache = { key: incidentKey, values: surfaceIlluminance(room, scheme, layout, raysPerFixture) }
     }
     if (workplaneCache?.key !== planeKey) {
-      workplaneCache = { key: planeKey, weights: workplaneTransfer(room, layout.workplane * unit, layout.grid) }
+      workplaneCache = {
+        key: planeKey,
+        weights: workplaneTransfer(room, layout.workplane * unit, xs.map(x => x * unit), ys.map(y => y * unit)),
+      }
     }
     const { weights } = workplaneCache
     const incident = incidentCache.values
@@ -191,7 +201,7 @@ export function createRoomSolver() {
 
     const reflectance = Float64Array.from(room.patches, ({ face }) => layout.reflectance[face.material])
     const { outgoing, converged } = solveDiffuseBounces(room.transfer, reflectance, incident)
-    const conversion = unit ** 2 * layout.lightLoss
+    const conversion = unit ** 2 * lightFactor
     const values = new Float64Array(direct.values.length)
     for (let index = 0; index < values.length; index++) {
       values[index] = weightedSum(weights, index * outgoing.length, outgoing) * conversion

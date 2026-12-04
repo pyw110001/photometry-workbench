@@ -77,10 +77,10 @@ function normalizeRow(weights: Float64Array, start: number, count: number, sum: 
   return true
 }
 
-export function createReflectionRoom(dimensions: Vector): ReflectionRoom | null {
+export function createReflectionRoom(dimensions: Vector, longestSideDivisions = 10): ReflectionRoom | null {
   const extent = Math.max(...dimensions)
   const size: Vector = [dimensions[0] / extent, dimensions[1] / extent, dimensions[2] / extent]
-  const divisions = size.map(length => Math.max(1, Math.round(length * 10)))
+  const divisions = size.map(length => Math.max(1, Math.round(length * longestSideDivisions)))
   const faces: Face[] = []
   const patches: Patch[] = []
 
@@ -143,15 +143,17 @@ function cornersAbove(patch: Patch, height: number): Corners | null {
   return patchCorners(face, face.uAxis === 2 ? [height, u1, v0, v1] : [u0, u1, height, v1])
 }
 
-export function workplaneTransfer(room: ReflectionRoom, height: number, samples: number): Float64Array | null {
+export function workplaneTransfer(room: ReflectionRoom, height: number, xs: number[], ys: number[]): Float64Array | null {
   const z = height / room.extent
   const count = room.patches.length
   const visible = room.patches.map(patch => cornersAbove(patch, z))
-  const weights = new Float64Array(samples ** 2 * count)
-  for (let y = 0; y < samples; y++) {
-    for (let x = 0; x < samples; x++) {
-      const point: Vector = [(x + 0.5) / samples * room.size[0], (y + 0.5) / samples * room.size[1], z]
-      const start = (y * samples + x) * count
+  const weights = new Float64Array(xs.length * ys.length * count)
+  const xPositions = xs.map(x => x / room.extent)
+  const yPositions = ys.map(y => y / room.extent)
+  for (let y = 0; y < ys.length; y++) {
+    for (let x = 0; x < xs.length; x++) {
+      const point: Vector = [xPositions[x], yPositions[y], z]
+      const start = (y * xs.length + x) * count
       let sum = 0
       for (let column = 0; column < count; column++) {
         const corners = visible[column]

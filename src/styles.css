@@ -316,6 +316,9 @@ details[open] > summary > svg { transform: rotate(90deg); }
 .two-fields .field { grid-template-columns: auto minmax(0, 1fr); --field-gap: 6px; }
 .two-fields .field-label { white-space: nowrap; font-size: 13px; }
 .two-fields input { padding-inline: 6px; }
+.workplane-details summary { display: flex; align-items: center; gap: 5px; padding: 4px 0; font-size: 14px; font-weight: 650; }
+.workplane-details .field-help { margin: 4px 0 8px; }
+.workplane-details .two-fields { margin-top: 6px; }
 .block-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
 .block-title .check-label { color: var(--muted); font-size: 12px; }
 .room-figure {
@@ -353,6 +356,8 @@ details[open] > summary > svg { transform: rotate(90deg); }
 .room-metric:last-child { border: 0; }
 .room-metric dt { color: var(--detail-ink, #30485f); min-width: 0; }
 .room-metric dd { font-weight: 650; text-align: end; white-space: nowrap; }
+.calculation-conditions .room-metric { padding-block: 4px; font-size: 14px; }
+.calculation-conditions .room-metric dd { white-space: normal; overflow-wrap: anywhere; }
 .dimension-controls .check-label { min-height: 28px; }
 .cavity-details { padding: 11px 0 0; border-top: 1px solid var(--rule, #c0d1e4); }
 .cavity-details summary { display: flex; gap: 5px; align-items: center; font-size: 14px; font-weight: 680; }
@@ -538,8 +543,10 @@ details[open] > summary > svg { transform: rotate(90deg); }
   .data-table th, .data-table td { padding: 4px 6px; font-size: 11px; }
   .calculator-print-sheet > p { margin-top: 8px; }
   .print-geometry { padding: 9px 0; margin-top: 9px; border-block: 1px solid #b5c8dc; color: #354d66; font-size: 13px; }
-  .print-geometry p + p { margin-top: 4px; }
-  .print-room-drawing { height: 320px; margin-top: 9px; break-inside: avoid; }
+  .print-geometry p + p { margin-top: 3px; }
+  .print-room-drawing { height: 290px; margin-top: 9px; break-inside: avoid; }
+  .calculator-print-sheet .room-legend { row-gap: 13px; padding-bottom: 13px; }
+  .calculator-print-sheet > .field-help { margin-top: 5px; font-size: 11px; }
   .print-room-results { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; break-inside: avoid; }
   .print-room-results h2, .print-fixture h2 { font-size: 18px; }
   .print-room-results .room-metric { font-size: 12px; }

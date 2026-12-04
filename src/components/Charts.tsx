@@ -151,8 +151,8 @@ function heatColor(value: number, min: number, max: number): string {
   return 'rgb(' + rgb.join(',') + ')'
 }
 
-export function roomContourLevels(grid: GridResult): number[] {
-  if (!(grid.max > grid.min)) return []
+export function roomContourLevels(grid: GridResult, samples: RoomLayout['workplaneGrid']): number[] {
+  if (!(grid.max > grid.min) || samples.xs.length < 2 || samples.ys.length < 2) return []
   const step = graphStep((grid.max - grid.min) / 4)
   return Array.from({ length: 5 }, (_, index) => (Math.floor(grid.min / step) + 1 + index) * step)
     .filter(level => level > grid.min && level < grid.max)
@@ -213,39 +213,40 @@ function dimension(ctx: CanvasRenderingContext2D, palette: RoomPalette, start: P
 }
 
 function plotGrid(ctx: CanvasRenderingContext2D, layout: RoomLayout, grid: GridResult | null, project: Projection, z: number, pendingColor: string) {
-  const { length, width, grid: count } = layout
+  const { minX, maxX, minY, maxY, xs, ys } = layout.workplaneGrid
   if (!grid) {
     ctx.fillStyle = pendingColor
-    polygon(ctx, [project(0, 0, z), project(length, 0, z), project(length, width, z), project(0, width, z)], true)
+    polygon(ctx, [project(minX, minY, z), project(maxX, minY, z), project(maxX, maxY, z), project(minX, maxY, z)], true)
     return
   }
-  const dx = length / count
-  const dy = width / count
-  const xs = Array.from({ length: count }, (_, index) => (index + 0.5) * dx)
-  const ys = Array.from({ length: count }, (_, index) => (index + 0.5) * dy)
+  const xEdges = [minX, ...xs.slice(1).map((x, index) => (x + xs[index]) / 2), maxX]
+  const yEdges = [minY, ...ys.slice(1).map((y, index) => (y + ys[index]) / 2), maxY]
   ctx.save()
   ctx.lineWidth = 0.5
   ctx.strokeStyle = 'rgba(255, 255, 255, .29)'
-  ys.forEach((y, row) => xs.forEach((x, column) => {
+  ys.forEach((_, row) => xs.forEach((_, column) => {
     const cell = [
-      project(x - dx / 2, y - dy / 2, z), project(x + dx / 2, y - dy / 2, z),
-      project(x + dx / 2, y + dy / 2, z), project(x - dx / 2, y + dy / 2, z),
+      project(xEdges[column], yEdges[row], z), project(xEdges[column + 1], yEdges[row], z),
+      project(xEdges[column + 1], yEdges[row + 1], z), project(xEdges[column], yEdges[row + 1], z),
     ]
-    ctx.fillStyle = heatColor(grid.values[row * count + column], grid.min, grid.max)
+    ctx.fillStyle = heatColor(grid.values[row * xs.length + column], grid.min, grid.max)
     polygon(ctx, cell, true)
     ctx.stroke()
   }))
-  const values = ys.map((_, row) => Array.from(grid.values.subarray(row * count, (row + 1) * count)))
-  const contours = extractContours({ xs, zs: ys, values }, roomContourLevels(grid))
-  ctx.strokeStyle = 'rgba(250, 255, 255, .88)'
-  ctx.lineWidth = 0.95
-  for (const contour of contours) {
-    ctx.beginPath()
-    for (const [a, b] of contour.segments) {
-      ctx.moveTo(...project(a[0], a[1], z))
-      ctx.lineTo(...project(b[0], b[1], z))
+  const levels = roomContourLevels(grid, layout.workplaneGrid)
+  if (levels.length) {
+    const values = ys.map((_, row) => Array.from(grid.values.subarray(row * xs.length, (row + 1) * xs.length)))
+    const contours = extractContours({ xs, zs: ys, values }, levels)
+    ctx.strokeStyle = 'rgba(250, 255, 255, .88)'
+    ctx.lineWidth = 0.95
+    for (const contour of contours) {
+      ctx.beginPath()
+      for (const [a, b] of contour.segments) {
+        ctx.moveTo(...project(a[0], a[1], z))
+        ctx.lineTo(...project(b[0], b[1], z))
+      }
+      ctx.stroke()
     }
-    ctx.stroke()
   }
   ctx.restore()
 }
@@ -382,7 +383,10 @@ function drawElevation(ctx: CanvasRenderingContext2D, w: number, h: number, layo
   ctx.strokeStyle = palette.workplane
   ctx.lineWidth = 1.2
   ctx.setLineDash([6, 5])
-  line(ctx, [x, z(layout.workplane)], [right, z(layout.workplane)])
+  const { minX, maxX, minY, maxY } = layout.workplaneGrid
+  const planeStart = x + (alongX ? minX : minY) * scale
+  const planeEnd = x + (alongX ? maxX : maxY) * scale
+  line(ctx, [planeStart, z(layout.workplane)], [planeEnd, z(layout.workplane)])
   ctx.setLineDash([])
   const count = alongX ? layout.columns : layout.rows
   const edge = alongX ? layout.edgeX : layout.edgeY

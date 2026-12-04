@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { createLuminaire, initialGenerator } from './photometry'
-import { calculateGrid, initialRoom, makeScheme, planRoom } from './room'
+import { calculateGrid, centeredSamples, initialRoom, makeScheme, planRoom } from './room'
 import type { RoomDraft, Scheme } from './room'
 import { createReflectionRoom, workplaneTransfer } from './roomGeometry'
 import { createRoomSolver, solveDiffuseBounces } from './roomReflection'
@@ -53,7 +53,7 @@ describe('room surface interreflection', () => {
     expect(converged).toBe(true)
     // Each surface reflects 50 lx on the first bounce, then 25 lx, then 12.5 lx, ...
     expect(Array.from(outgoing).every(value => Math.abs(value - 100) < 0.5)).toBe(true)
-    const projection = workplaneTransfer(room, 0.75, 25)!
+    const projection = workplaneTransfer(room, 0.75, centeredSamples(0, 3, 25), centeredSamples(0, 4, 25))!
     for (const point of [0, 312, 624]) {
       let reflected = 0
       for (let patch = 0; patch < count; patch++) reflected += projection[point * count + patch] * outgoing[patch]

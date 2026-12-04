@@ -5,13 +5,20 @@ export type RoomView = 'plan' | 'iso' | 'x' | 'y'
 
 export interface RoomDraft {
   units: 'metric' | 'imperial'
-  grid: 25 | 40
+  grid: 25 | 40 | 'custom'
+  sampleColumns?: string
+  sampleRows?: string
+  marginXStart?: string
+  marginXEnd?: string
+  marginYStart?: string
+  marginYEnd?: string
   length: string
   width: string
   height: string
   workplane: string
   mounting: 'recessed' | 'surface' | 'suspended'
   mountingHeight: string
+  photometricHeight?: string
   reflectCeiling: string
   reflectWalls: string
   reflectFloor: string
@@ -28,7 +35,8 @@ export interface Scheme {
   id: string
   luminaire: Luminaire
   lightLoss: string
-  rotation: 0 | 90 | 180 | 270
+  outputPercent?: string
+  rotation: number
   symbol: Opening['shape']
   symbolLength: string
   symbolWidth: string
@@ -40,13 +48,28 @@ export interface RoomReflectance {
   floor: number
 }
 
+export interface WorkplaneGrid {
+  minX: number
+  maxX: number
+  minY: number
+  maxY: number
+  xs: number[]
+  ys: number[]
+}
+
+interface FixturePosition {
+  x: number
+  y: number
+}
+
 export interface RoomLayout {
   units: RoomDraft['units']
-  grid: RoomDraft['grid']
+  workplaneGrid: WorkplaneGrid
   length: number
   width: number
   height: number
   workplane: number
+  mountingHeight: number
   fixtureHeight: number
   mountingDistance: number
   rows: number
@@ -55,6 +78,7 @@ export interface RoomLayout {
   spacingY: number
   edgeX: number
   edgeY: number
+  fixtureLocations?: FixturePosition[]
   required: number
   installed: number
   average: number
@@ -64,6 +88,8 @@ export interface RoomLayout {
   fcr: number
   cu: number
   lightLoss: number
+  outputPercent: number
+  lightFactor: number
   reflectance: RoomReflectance
   flux: number
   downRatio: number
@@ -72,6 +98,7 @@ export interface RoomLayout {
 }
 
 export type RoomIssue = 'size' | 'reflectance' | 'target' | 'spacing' | 'room-fit' | 'light-loss' | 'flux' | 'layout-size'
+  | 'workplane-range' | 'workplane-grid' | 'light-output' | 'no-output-target'
 
 export interface GridResult {
   values: Float64Array
@@ -84,6 +111,8 @@ const metresPerFoot = 0.3048
 const luxPerFootCandle = 1 / metresPerFoot ** 2
 const radToDeg = 180 / Math.PI
 const maxFixtureSamples = 8_000_000
+const maxRoomFixtures = 12_800
+export const maxWorkplaneSamples = 4_096
 
 export function initialRoom(): RoomDraft {
   return {
@@ -96,7 +125,7 @@ export function initialRoom(): RoomDraft {
 
 export function makeScheme(luminaire: Luminaire): Scheme {
   return {
-    id: crypto.randomUUID(), luminaire, lightLoss: '1', rotation: 0,
+    id: crypto.randomUUID(), luminaire, lightLoss: '1', outputPercent: '100', rotation: 0,
     symbol: luminaire.opening.shape,
     symbolLength: String(luminaire.opening.length || 0.1),
     symbolWidth: String(luminaire.opening.width || 0.1),
@@ -115,6 +144,10 @@ export function roomMetreScale(units: RoomDraft['units']) {
 
 function positive(value: number): boolean {
   return Number.isFinite(value) && value > 0
+}
+
+export function centeredSamples(start: number, end: number, count: number): number[] {
+  return Array.from({ length: count }, (_, index) => start + (index + 0.5) / count * (end - start))
 }
 
 function cavity(height: number, length: number, width: number): number {
@@ -143,11 +176,25 @@ export function chooseArrangement(required: number, aspect: number, fixedCount: 
 
 export function planRoom(draft: RoomDraft, scheme: Scheme): { layout?: RoomLayout; issue?: RoomIssue } {
   const [length, width, height, workplane] = [draft.length, draft.width, draft.height, draft.workplane].map(readNumber)
-  const fixtureHeight = draft.mounting === 'suspended' ? readNumber(draft.mountingHeight) : height
-  if (![length, width, height, fixtureHeight].every(positive) || !Number.isFinite(length * width)
-    || !Number.isFinite(workplane) || workplane < 0 || fixtureHeight <= workplane || fixtureHeight > height) {
+  const mountingHeight = draft.mounting === 'suspended' ? readNumber(draft.mountingHeight) : height
+  const fixtureHeight = draft.photometricHeight?.trim() ? readNumber(draft.photometricHeight) : mountingHeight
+  if (![length, width, height, mountingHeight, fixtureHeight, length * width].every(positive)
+    || !Number.isFinite(workplane) || workplane < 0 || Math.min(mountingHeight, fixtureHeight) <= workplane
+    || Math.max(mountingHeight, fixtureHeight) > height) {
     return { issue: 'size' }
   }
+  const [minX, endX, minY, endY] = [draft.marginXStart, draft.marginXEnd, draft.marginYStart, draft.marginYEnd]
+    .map(value => value?.trim() ? readNumber(value) : 0)
+  const maxX = length - endX
+  const maxY = width - endY
+  if ([minX, endX, minY, endY].some(value => !Number.isFinite(value) || value < 0) || maxX <= minX || maxY <= minY) {
+    return { issue: 'workplane-range' }
+  }
+  const [sampleColumns, sampleRows] = draft.grid === 'custom'
+    ? [readNumber(draft.sampleColumns ?? '25'), readNumber(draft.sampleRows ?? '25')]
+    : [draft.grid, draft.grid]
+  if (![sampleColumns, sampleRows].every(value => Number.isInteger(value) && value > 0)
+    || sampleColumns * sampleRows > maxWorkplaneSamples) return { issue: 'workplane-grid' }
   const reflection = [draft.reflectCeiling, draft.reflectWalls, draft.reflectFloor].map(readNumber)
   if (reflection.some(value => !Number.isFinite(value) || value < 0 || value > 100)) return { issue: 'reflectance' }
   const [ceiling, wall, floor] = reflection.map(value => value / 100)
@@ -158,20 +205,24 @@ export function planRoom(draft: RoomDraft, scheme: Scheme): { layout?: RoomLayou
   }
   const lightLoss = readNumber(scheme.lightLoss)
   if (!Number.isFinite(lightLoss) || lightLoss < 0.1 || lightLoss > 1) return { issue: 'light-loss' }
+  const outputPercent = readNumber(scheme.outputPercent ?? '100')
+  if (!Number.isFinite(outputPercent) || outputPercent < 0 || outputPercent > 100) return { issue: 'light-output' }
+  const lightFactor = lightLoss * (outputPercent / 100)
   const summary = summarize(scheme.luminaire)
   const flux = summary.flux
   if (!positive(flux)) return { issue: 'flux' }
   const downRatio = clamp(summary.down / flux, 0, 1)
-  const mountingDistance = Math.max(0.1, fixtureHeight - workplane)
-  const rcr = cavity(mountingDistance, length, width)
+  const mountingDistance = fixtureHeight - workplane
+  const rcr = cavity(Math.max(0.1, mountingHeight - workplane), length, width)
   const reflectanceFactor = clamp(0.55 + ceiling * 0.18 + wall * 0.22 + floor * 0.05, 0.45, 0.95)
   const concentration = summary.peak.gamma <= 45 ? 1.05 : 0.92
   const cu = clamp(downRatio * reflectanceFactor * concentration / (1 + 0.13 * rcr), 0.2, 0.95)
   const area = length * width
   const automatic = draft.automatic && (count > 0 || target > 0)
   let [rows, columns, spacingX, spacingY] = [draft.rows, draft.columns, draft.spacingX, draft.spacingY].map(readNumber)
-  const required = automatic ? count || Math.max(1, Math.ceil(target * area / (flux * cu * lightLoss))) : rows * columns
-  const maximum = Math.floor(maxFixtureSamples / (draft.grid ** 2))
+  if (automatic && count === 0 && lightFactor === 0) return { issue: 'no-output-target' }
+  const required = automatic ? count || Math.max(1, Math.ceil(target * area / (flux * cu * lightFactor))) : rows * columns
+  const maximum = Math.min(maxRoomFixtures, Math.floor(maxFixtureSamples / (sampleColumns * sampleRows)))
   if (required > maximum) return { issue: 'layout-size' }
   if (automatic) {
     ({ rows, columns } = chooseArrangement(required, length / width, count > 0))
@@ -188,19 +239,23 @@ export function planRoom(draft: RoomDraft, scheme: Scheme): { layout?: RoomLayou
 
   return {
     layout: {
-      units: draft.units, grid: draft.grid, length, width, height, workplane, fixtureHeight,
+      units: draft.units, length, width, height, workplane, mountingHeight, fixtureHeight,
+      workplaneGrid: {
+        minX, maxX, minY, maxY,
+        xs: centeredSamples(minX, maxX, sampleColumns), ys: centeredSamples(minY, maxY, sampleRows),
+      },
       mountingDistance, rows, columns, spacingX, spacingY, edgeX, edgeY, required, installed,
-      average: installed * flux * cu * lightLoss / area,
+      average: installed * flux * cu * lightFactor / area,
       powerDensity: installed * scheme.luminaire.watts / area,
-      rcr, ccr: cavity(height - fixtureHeight, length, width), fcr: cavity(workplane, length, width),
-      cu, lightLoss, reflectance: { ceiling, walls: wall, floor }, flux, downRatio,
+      rcr, ccr: cavity(height - mountingHeight, length, width), fcr: cavity(workplane, length, width),
+      cu, lightLoss, outputPercent, lightFactor, reflectance: { ceiling, walls: wall, floor }, flux, downRatio,
       peakCandela: summary.peak.value, automatic,
     },
   }
 }
 
-export function fixturePositions(layout: RoomLayout) {
-  return Array.from({ length: layout.installed }, (_, index) => ({
+export function fixturePositions(layout: RoomLayout): FixturePosition[] {
+  return layout.fixtureLocations ?? Array.from({ length: layout.installed }, (_, index) => ({
     x: layout.edgeX + index % layout.columns * layout.spacingX,
     y: layout.edgeY + Math.floor(index / layout.columns) * layout.spacingY,
   }))
@@ -209,26 +264,26 @@ export function fixturePositions(layout: RoomLayout) {
 export function calculateGrid(scheme: Scheme, layout: RoomLayout): GridResult {
   const metric = layout.units === 'metric'
   const unit = roomMetreScale(layout.units)
-  const dz = Math.max(0.05, layout.mountingDistance * unit)
+  const dz = layout.mountingDistance * unit
   const positions = fixturePositions(layout).map(({ x, y }) => ({ x: x * unit, y: y * unit }))
-  const values = new Float64Array(layout.grid ** 2)
-  for (let y = 0; y < layout.grid; y++) {
-    const pointY = (y + 0.5) / layout.grid * layout.width * unit
-    for (let x = 0; x < layout.grid; x++) {
-      const pointX = (x + 0.5) / layout.grid * layout.length * unit
+  const { xs, ys } = layout.workplaneGrid
+  const values = new Float64Array(xs.length * ys.length)
+  for (let y = 0; y < ys.length; y++) {
+    const pointY = ys[y] * unit
+    for (let x = 0; x < xs.length; x++) {
+      const pointX = xs[x] * unit
       let illuminance = 0
       for (const light of positions) {
         const dx = pointX - light.x
         const dy = pointY - light.y
         const horizontalSquared = dx * dx + dy * dy
         const gamma = Math.atan2(Math.sqrt(horizontalSquared), dz) * radToDeg
-        if (gamma >= 89.9) continue
         const c = Math.atan2(dx, dy) * radToDeg + scheme.rotation
         const distanceSquared = horizontalSquared + dz * dz
         illuminance += atAngle(scheme.luminaire.grid, gamma, c) * dz / Math.pow(distanceSquared, 1.5)
       }
       if (!metric) illuminance /= luxPerFootCandle
-      values[y * layout.grid + x] = illuminance
+      values[y * xs.length + x] = illuminance
     }
   }
   return summarizeGrid(values)

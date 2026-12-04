@@ -3,7 +3,7 @@ import type { Dispatch, DragEvent, SetStateAction } from 'react'
 import { ChevronDown, ChevronRight, FolderOpen, Plus, Printer, RotateCcw, Upload } from 'lucide-react'
 import { readPhotometryFile } from '../domain/photometricFiles'
 import { readNumber } from '../domain/photometry'
-import { initialRoom, makeScheme, planRoom, roomUnits } from '../domain/room'
+import { initialRoom, makeScheme, maxWorkplaneSamples, planRoom, roomUnits } from '../domain/room'
 import type { GridResult, RoomDraft, RoomIssue, RoomLayout, RoomView, Scheme } from '../domain/room'
 import type { IlluminanceLayer, RoomIlluminance } from '../domain/roomReflection'
 import { PlaneLegend, PolarChart, RoomChart, roomContourLevels } from './Charts'
@@ -43,6 +43,7 @@ function reflectionNotice(result: RoomIlluminance | null, t: Translate): string 
 const roomIssue: Record<RoomIssue, CalculatorLabel> = {
   size: 'issueSize', reflectance: 'issueReflection', target: 'issueTarget', spacing: 'issueSpacing',
   'room-fit': 'issueFit', 'light-loss': 'issueLLF', flux: 'issueFlux', 'layout-size': 'issueCount',
+  'workplane-range': 'issueRange', 'workplane-grid': 'issueGrid', 'light-output': 'issueOutput', 'no-output-target': 'issueZeroOutput',
 }
 
 function schemeName(index: number): string {
@@ -51,8 +52,11 @@ function schemeName(index: number): string {
   return name
 }
 
-function RoomSettings({ room, patch, current, layout, open, t }: {
-  room: RoomDraft; patch: (patch: Partial<RoomDraft>) => void; current?: Scheme; layout?: RoomLayout; open: () => void; t: Translate
+const marginFields = ['marginXStart', 'marginXEnd', 'marginYStart', 'marginYEnd'] as const
+
+function RoomSettings({ room, patch, current, layout, editScheme, open, t }: {
+  room: RoomDraft; patch: (patch: Partial<RoomDraft>) => void; current?: Scheme; layout?: RoomLayout
+  editScheme: (patch: Partial<Scheme>) => void; open: () => void; t: Translate
 }) {
   const unit = roomUnits(room.units)
   const change = (key: keyof RoomDraft) => (value: string) => patch({ [key]: value })
@@ -69,13 +73,24 @@ function RoomSettings({ room, patch, current, layout, open, t }: {
       <div className="room-block">
         <h2 id="settings-heading">{t('settings')}</h2>
         <SelectField label={t('units')} value={room.units} options={[['metric', 'Meters - Lux'], ['imperial', 'Feet - FC']]} onChange={units => patch({ units })} />
-        <SelectField label={t('samples')} value={room.grid === 25 ? '25' : '40'} options={[['25', 'Standard 25 × 25'], ['40', 'Fine 40 × 40']]} onChange={value => patch({ grid: value === '25' ? 25 : 40 })} />
+        <SelectField label={t('samples')} value={String(room.grid) as '25' | '40' | 'custom'}
+          options={[['25', 'Standard 25 × 25'], ['40', 'Fine 40 × 40'], ['custom', t('customSamples')]]}
+          onChange={value => patch({ grid: value === 'custom' ? value : value === '25' ? 25 : 40 })} />
+        {room.grid === 'custom' && <div className="two-fields">
+          <NumberField label={t('sampleColumns')} value={room.sampleColumns ?? '25'} min={1} max={maxWorkplaneSamples} onChange={change('sampleColumns')} />
+          <NumberField label={t('sampleRows')} value={room.sampleRows ?? '25'} min={1} max={maxWorkplaneSamples} onChange={change('sampleRows')} />
+        </div>}
         <div className="field room-file">
           <span className="field-label">{t('file')}</span>
           <button className="file-control" type="button" onClick={open} title={current?.luminaire.filename ?? t('import')}>
             <span>{current?.luminaire.filename ?? t('noFile')}</span><FolderOpen size={17} />
           </button>
         </div>
+        {current && <>
+          <NumberField label={t('llf')} min={0.1} max={1} step={0.01} value={current.lightLoss} onChange={lightLoss => editScheme({ lightLoss })} />
+          <NumberField label={t('lightOutput')} unit="%" min={0} max={100} step={0.1} value={current.outputPercent ?? '100'}
+            onChange={outputPercent => editScheme({ outputPercent })} />
+        </>}
       </div>
       <div className="room-block">
         <h2>{t('room')}</h2>
@@ -92,6 +107,16 @@ function RoomSettings({ room, patch, current, layout, open, t }: {
               ? { mounting, mountingHeight: room.height } : { mounting })
           }} />
         {room.mounting === 'suspended' && <NumberField label={t('fixtureHeight')} value={room.mountingHeight} unit={unit.dimension} step={0.05} min={0.05} onChange={change('mountingHeight')} />}
+        <NumberField label={t('photometricHeight')} value={room.photometricHeight ?? ''} placeholder={t('useMountingHeight')}
+          unit={unit.dimension} step={0.01} min={0} onChange={change('photometricHeight')} />
+        <details className="workplane-details">
+          <summary><ChevronRight size={16} aria-hidden="true" />{t('workplaneMargins')}</summary>
+          <p className="field-help">{t('workplaneHelp')}</p>
+          <div className="two-fields">
+            {marginFields.map(field => <NumberField key={field} label={t(field)} value={room[field] ?? '0'} unit={unit.dimension}
+              step={0.01} min={0} onChange={change(field)} />)}
+          </div>
+        </details>
       </div>
       <div className="room-block">
         <h2>{t('reflectance')}</h2>
@@ -111,7 +136,7 @@ function RoomSettings({ room, patch, current, layout, open, t }: {
             if (checked || !layout) patch({ automatic: checked })
             else patch({
               automatic: false, rows: String(layout.rows), columns: String(layout.columns),
-              spacingX: String(Number(layout.spacingX.toFixed(5))), spacingY: String(Number(layout.spacingY.toFixed(5))),
+              spacingX: String(layout.spacingX), spacingY: String(layout.spacingY),
             })
           }} />{t('auto')}</label>
         </div>
@@ -154,7 +179,6 @@ function resultMetrics(layout: RoomLayout | undefined, result: RoomIlluminance |
     [t('maximum'), withUnit(grid?.max, unit.illuminance, digits), 'illuminance-max'],
     ['Emin/Eavg', displayNumber(grid && grid.average > 0 ? grid.min / grid.average : null), 'uniformity-avg'],
     ['Emin/Emax', displayNumber(grid && grid.max > 0 ? grid.min / grid.max : null), 'uniformity-max'],
-    [t('calculated'), withUnit(layout?.average, unit.illuminance, 0), 'lumen-average'],
     [t('density'), withUnit(layout?.powerDensity, unit.power), 'power-density'],
     [t('quantity'), displayNumber(layout?.installed, 0), 'installed-count'],
   ]
@@ -162,10 +186,22 @@ function resultMetrics(layout: RoomLayout | undefined, result: RoomIlluminance |
 
 function spacingMetrics(layout: RoomLayout | undefined, unit: ReturnType<typeof roomUnits>, t: Translate): Metric[] {
   return [
+    [t('calculated'), withUnit(layout?.average, unit.illuminance, 0), 'lumen-average'],
     [t('spacing'), layout ? displayNumber(layout.spacingX) + ' × ' + withUnit(layout.spacingY, unit.dimension) : '—', 'fixture-spacing'],
     [t('layout'), layout ? layout.columns + ' × ' + layout.rows : '—', 'arrangement'],
     [t('edgeX'), withUnit(layout?.edgeX, unit.dimension), 'outside-x'],
     [t('edgeY'), withUnit(layout?.edgeY, unit.dimension), 'outside-y'],
+  ]
+}
+
+function workplaneConditions(layout: RoomLayout | undefined, t: Translate): Metric[] {
+  const grid = layout?.workplaneGrid
+  const unit = layout ? roomUnits(layout.units).dimension : ''
+  const range = (start: number, end: number) => displayNumber(start, 6) + '–' + withUnit(end, unit, 6)
+  return [
+    [t('calculationRangeX'), grid ? range(grid.minX, grid.maxX) : '—', 'calculation-x'],
+    [t('calculationRangeY'), grid ? range(grid.minY, grid.maxY) : '—', 'calculation-y'],
+    [t('samples'), grid ? `${grid.xs.length} × ${grid.ys.length}` : '—', 'calculation-grid'],
   ]
 }
 
@@ -180,8 +216,12 @@ function ResultPanel({ workspace, patch, result, layout, label, t }: {
         <MetricRows rows={resultMetrics(layout, result, workspace.layer, unit, t)} />
       </div>
       <div className="room-block">
-        <h2>{t('spacingResult')}</h2>
+        <h2>{t('layoutEstimate')}</h2>
         <MetricRows rows={spacingMetrics(layout, unit, t)} />
+      </div>
+      <div className="room-block calculation-conditions">
+        <h2>{t('calculationConditions')}</h2>
+        <MetricRows rows={workplaneConditions(layout, t)} />
       </div>
       <div className="room-block dimension-controls">
         <label className="check-label"><input type="checkbox" checked={workspace.showRoom} onChange={event => patch({ showRoom: event.target.checked })} />{t('room')}</label>
@@ -208,7 +248,7 @@ function ResultPanel({ workspace, patch, result, layout, label, t }: {
 }
 
 function HeatLegend({ grid, layout, layer, t }: { grid: GridResult; layout: RoomLayout; layer: IlluminanceLayer; t: Translate }) {
-  const contours = roomContourLevels(grid)
+  const contours = roomContourLevels(grid, layout.workplaneGrid)
   const innerTicks = contours.filter(level => {
     const ratio = (level - grid.min) / (grid.max - grid.min)
     return ratio > 0.12 && ratio < 0.88
@@ -255,13 +295,12 @@ function FixturePanel({ workspace, scheme, plans, choose, onEdit, onAdd, t }: {
       {scheme && <div className="fixture-detail">
         <div className="fixture-fields">
           <div className="fixture-name"><span>{t('model')}</span><strong>{scheme.luminaire.model}</strong></div>
-          <NumberField label={t('llf')} min={0.1} max={1} step={0.01} value={scheme.lightLoss} onChange={lightLoss => onEdit({ lightLoss })} />
           <NumberField label={t('emitters')} value={String(scheme.luminaire.emitters)} />
           <NumberField label={t('lampLumens')} unit="lm" value={String(Math.round(scheme.luminaire.lampLumens ?? (layout?.flux ?? 0) / scheme.luminaire.emitters))} />
           <NumberField label={t('watts')} unit="W" value={String(scheme.luminaire.watts)} />
-          <NumberField label={t('suspension')} unit={unit.dimension} value={layout ? String(Number((layout.height - layout.fixtureHeight).toFixed(2))) : ''} />
+          <NumberField label={t('suspension')} unit={unit.dimension} value={layout ? String(Number((layout.height - layout.mountingHeight).toFixed(2))) : ''} />
           <SelectField label={t('rotation')} value={String(scheme.rotation) as '0' | '90' | '180' | '270'} options={[['0', '0°'], ['90', '90°'], ['180', '180°'], ['270', '270°']]}
-            onChange={rotation => onEdit({ rotation: Number(rotation) as Scheme['rotation'] })} />
+            onChange={rotation => onEdit({ rotation: Number(rotation) })} />
           <SelectField label={t('symbol')} value={scheme.symbol} options={[['rectangle', t('rectangular')], ['circle', t('circular')]]} onChange={symbol => onEdit({ symbol })} />
           <NumberField label={t('symbolLength')} unit={unit.dimension} min={0} step={0.01} value={scheme.symbolLength} onChange={symbolLength => onEdit({ symbolLength })} />
           {scheme.symbol === 'rectangle' && <NumberField label={t('symbolWidth')} unit={unit.dimension} min={0} step={0.01} value={scheme.symbolWidth} onChange={symbolWidth => onEdit({ symbolWidth })} />}
@@ -302,9 +341,12 @@ function CalculatorPrint({ layout, grid, result, layer, scheme, label, room, t }
       <p>{label} · {scheme.luminaire.model}{scheme.luminaire.maker && ' · ' + scheme.luminaire.maker}</p>
       <div className="print-geometry">
         <p>{t('room')} {displayNumber(layout.length)} × {displayNumber(layout.width)} × {withUnit(layout.height, unit.dimension)}
-          {' · '}{t('workplane')} {withUnit(layout.workplane, unit.dimension)}{' · '}{t('samples')} {layout.grid} × {layout.grid}</p>
-        <p>{t('installation')} {t(room.mounting)} · {t('fixtureHeight')} {withUnit(layout.fixtureHeight, unit.dimension)}
-          {' · '}{t('ceiling')} {room.reflectCeiling}% · {t('walls')} {room.reflectWalls}% · {t('floor')} {room.reflectFloor}%</p>
+          {' · '}{t('workplane')} {withUnit(layout.workplane, unit.dimension, 6)}</p>
+        <p>{workplaneConditions(layout, t).map(([name, value]) => name + ' ' + value).join(' · ')}</p>
+        <p>{t('llf')} {displayNumber(layout.lightLoss, 6)}{' · '}{t('lightOutput')} {withUnit(layout.outputPercent, '%', 6)}</p>
+        <p>{t('installation')} {t(room.mounting)} · {t('fixtureHeight')} {withUnit(layout.mountingHeight, unit.dimension, 6)}
+          {' · '}{t('photometricHeight')} {withUnit(layout.fixtureHeight, unit.dimension, 6)}</p>
+        <p>{t('reflectance')} · {t('ceiling')} {room.reflectCeiling}% · {t('walls')} {room.reflectWalls}% · {t('floor')} {room.reflectFloor}%</p>
         <p>{t('layer')} · <strong>{t(layer)}</strong>{notice && ' · ' + notice}</p>
       </div>
       <div className="print-room-drawing"><RoomChart layout={layout} scheme={scheme} grid={grid}
@@ -312,12 +354,11 @@ function CalculatorPrint({ layout, grid, result, layer, scheme, label, room, t }
       <HeatLegend layout={layout} grid={grid} layer={layer} t={t} />
       <div className="print-room-results">
         <section><h2>{t('result')}</h2><MetricRows rows={resultMetrics(layout, result, layer, unit, t).map(([name, value]) => [name, value])} /></section>
-        <section><h2>{t('spacingResult')}</h2><MetricRows rows={spacingMetrics(layout, unit, t).map(([name, value]) => [name, value])} /></section>
+        <section><h2>{t('layoutEstimate')}</h2><MetricRows rows={spacingMetrics(layout, unit, t).map(([name, value]) => [name, value])} /></section>
       </div>
       <section className="print-fixture">
         <h2>{t('active')}</h2>
         <dl className="print-fixture-metrics">
-          <div><dt>{t('llf')}</dt><dd>{displayNumber(layout.lightLoss)}</dd></div>
           <div><dt>{t('emitters')}</dt><dd>{scheme.luminaire.emitters}</dd></div>
           <div><dt>{t('watts')}</dt><dd>{withUnit(scheme.luminaire.watts, 'W')}</dd></div>
           <div><dt>{t('cu')}</dt><dd>{displayNumber(layout.cu)}</dd></div>
@@ -449,7 +490,7 @@ export function Calculator({ workspace, setWorkspace, language, setLanguage, dar
         {errors.length > 0 && <div className="room-alert" role="alert">{errors.map(problem => <p key={problem}>{problem}</p>)}</div>}
         <div className="room-workspace">
           <RoomSettings room={workspace.room} patch={value => setWorkspace(previous => ({ ...previous, room: { ...previous.room, ...value } }))}
-            current={scheme} layout={layout} open={open} t={t} />
+            current={scheme} layout={layout} editScheme={updateScheme} open={open} t={t} />
           <section className="panel room-figure" aria-labelledby="room-drawing-heading">
             <div className="room-figure-header">
               <h2 id="room-drawing-heading">{t('plotting')}</h2>

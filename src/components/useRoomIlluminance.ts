@@ -24,7 +24,7 @@ export function useRoomIlluminance(scheme: Scheme | undefined, layout: RoomLayou
 
     const fallback = (request: RoomCalculationRequest) => {
       if (request !== latest) return
-      const direct = scaleGrid(calculateGrid(request.scheme, request.layout), request.layout.lightLoss)
+      const direct = scaleGrid(calculateGrid(request.scheme, request.layout), request.layout.lightFactor)
       publish(request, directOnly(direct, 'unavailable'))
     }
 
